@@ -18,7 +18,9 @@ import urllib.error
 import urllib.request
 import zipfile
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
+
+from pipeline import PipelineError, prepare
 
 OWNER = "redz4i"
 REPOSITORY = "planet2pc"
@@ -53,7 +55,7 @@ class Launcher(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(APP_NAME)
-        self.geometry("680x440")
+        self.geometry("760x560")
         self.minsize(600, 400)
         USER_DIR.mkdir(parents=True, exist_ok=True)
         try:
@@ -63,6 +65,9 @@ class Launcher(tk.Tk):
         self.game_dir = tk.StringVar(value=self.settings.get("game_dir", ""))
         self.executable = tk.StringVar(value=self.settings.get("executable", ""))
         self.elf = tk.StringVar(value=self.settings.get("elf", ""))
+        self.firmware = tk.StringVar(value=self.settings.get("firmware", ""))
+        self.self_command = tk.StringVar(value=self.settings.get("self_command", ""))
+        self.sdat_command = tk.StringVar(value=self.settings.get("sdat_command", ""))
         self.status = tk.StringVar(value="Ready. Select a local build or prepare one from your own game files.")
         self._make_ui()
         self.after(500, self.check_update)
@@ -82,18 +87,21 @@ class Launcher(tk.Tk):
         ttk.Label(box, text="Decrypted ELF").grid(row=2, column=0, sticky="w", padx=8, pady=6)
         ttk.Entry(box, textvariable=self.elf).grid(row=2, column=1, sticky="ew", padx=8, pady=6)
         ttk.Button(box, text="Browse…", command=self.choose_elf).grid(row=2, column=2, padx=8, pady=6)
+        ttk.Label(box, text="PS3 firmware/key dir").grid(row=3, column=0, sticky="w", padx=8, pady=6)
+        ttk.Entry(box, textvariable=self.firmware).grid(row=3, column=1, sticky="ew", padx=8, pady=6)
+        ttk.Button(box, text="Browse…", command=self.choose_firmware).grid(row=3, column=2, padx=8, pady=6)
         box.columnconfigure(1, weight=1)
         buttons = ttk.Frame(self)
         buttons.pack(fill="x", **pad)
         ttk.Button(buttons, text="Play", command=self.play).pack(side="left", padx=4)
         ttk.Button(buttons, text="Import savedata…", command=self.import_savedata).pack(side="left", padx=4)
-        ttk.Button(buttons, text="Prepare from ISO…", command=self.prepare_info).pack(side="left", padx=4)
+        ttk.Button(buttons, text="Prepare from ISO…", command=self.prepare_iso).pack(side="left", padx=4)
         ttk.Button(buttons, text="Check for updates", command=self.check_update).pack(side="left", padx=4)
         ttk.Label(self, textvariable=self.status, wraplength=640).pack(anchor="w", fill="x", **pad)
         ttk.Label(self, text="Updates are downloaded from this project's GitHub Releases. Game data and keys are never uploaded.", foreground="#555", wraplength=640).pack(anchor="w", padx=12, pady=4)
 
     def save(self):
-        self.settings.update(game_dir=self.game_dir.get().strip(), executable=self.executable.get().strip(), elf=self.elf.get().strip())
+        self.settings.update(game_dir=self.game_dir.get().strip(), executable=self.executable.get().strip(), elf=self.elf.get().strip(), firmware=self.firmware.get().strip(), self_command=self.self_command.get().strip(), sdat_command=self.sdat_command.get().strip())
         SETTINGS.write_text(json.dumps(self.settings, indent=2), "utf-8")
 
     def choose_folder(self):
@@ -114,6 +122,12 @@ class Launcher(tk.Tk):
         value = filedialog.askopenfilename(title="Select your decrypted game ELF", filetypes=[("ELF files", "*.elf"), ("All files", "*.*")])
         if value:
             self.elf.set(value)
+            self.save()
+
+    def choose_firmware(self):
+        value = filedialog.askdirectory(title="Select extracted PS3 firmware/key directory")
+        if value:
+            self.firmware.set(value)
             self.save()
 
     @staticmethod
@@ -178,12 +192,34 @@ class Launcher(tk.Tk):
         except OSError as exc:
             messagebox.showerror(APP_NAME, f"Could not start the game:\n{exc}")
 
-    def prepare_info(self):
+    def prepare_iso(self):
         iso = filedialog.askopenfilename(title="Select your legally obtained Special Edition ISO", filetypes=[("PS3 disc image", "*.iso"), ("All files", "*.*")])
         if not iso:
             return
-        messagebox.showinfo("Prepare a local build", "The ISO is not uploaded or modified. A retail ISO alone is not enough for the recomp build: you must also provide a decrypted EBOOT ELF and decrypted data.sdat, plus the Windows build tools. Retail SELF decryption needs your own legally obtained keys/tooling.\n\nThis launcher release does not contain game code or decryption keys. The ISO was selected at:\n" + iso)
-        self.status.set("ISO selected. The automated retail decryption/lift/build pipeline is not yet available in this launcher.")
+        if not self.firmware.get().strip(): self.choose_firmware()
+        if not self.firmware.get().strip(): return
+        if not self.self_command.get().strip():
+            value = simpledialog.askstring("SELF decryptor", "Command template for your decryptor. Use {input}, {output}, {firmware}, {keys}:")
+            if not value: return
+            self.self_command.set(value)
+        if not self.sdat_command.get().strip():
+            value = simpledialog.askstring("SDAT decryptor", "Command template for SDAT decryption. Use {input}, {output}, {firmware}, {keys}:")
+            if not value: return
+            self.sdat_command.set(value)
+        output_value = self.game_dir.get().strip() or filedialog.askdirectory(title="Choose preparation output folder")
+        if not output_value: return
+        output = pathlib.Path(output_value)
+        self.save(); self.status.set("Extracting ISO and decrypting locally…")
+        try:
+            manifest = prepare(pathlib.Path(iso), pathlib.Path(self.firmware.get()), output, self.self_command.get(), self.sdat_command.get())
+        except (PipelineError, OSError, ValueError) as exc:
+            self.status.set("Preparation failed.")
+            messagebox.showerror(APP_NAME, str(exc)); return
+        self.game_dir.set(manifest["game_root"])
+        self.elf.set(manifest["elf"])
+        self.save()
+        self.status.set("ISO preparation completed. Generated ELF and decrypted SDAT are ready for lifting/building.")
+        messagebox.showinfo(APP_NAME, "ISO preparation completed. The next step is the PPU/SPU lift and Windows build.")
 
     def check_update(self):
         self.status.set("Checking GitHub Releases…")
