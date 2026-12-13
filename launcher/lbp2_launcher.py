@@ -20,7 +20,7 @@ import zipfile
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-from pipeline import PipelineError, prepare
+from pipeline import PipelineError, lift_and_build, prepare
 
 OWNER = "redz4i"
 REPOSITORY = "planet2pc"
@@ -68,6 +68,8 @@ class Launcher(tk.Tk):
         self.firmware = tk.StringVar(value=self.settings.get("firmware", ""))
         self.self_command = tk.StringVar(value=self.settings.get("self_command", ""))
         self.sdat_command = tk.StringVar(value=self.settings.get("sdat_command", ""))
+        self.toolkit = tk.StringVar(value=self.settings.get("toolkit", ""))
+        self.project = tk.StringVar(value=self.settings.get("project", ""))
         self.status = tk.StringVar(value="Ready. Select a local build or prepare one from your own game files.")
         self._make_ui()
         self.after(500, self.check_update)
@@ -95,13 +97,14 @@ class Launcher(tk.Tk):
         buttons.pack(fill="x", **pad)
         ttk.Button(buttons, text="Play", command=self.play).pack(side="left", padx=4)
         ttk.Button(buttons, text="Import savedata…", command=self.import_savedata).pack(side="left", padx=4)
+        ttk.Button(buttons, text="Build native game", command=self.build_native).pack(side="left", padx=4)
         ttk.Button(buttons, text="Prepare from ISO…", command=self.prepare_iso).pack(side="left", padx=4)
         ttk.Button(buttons, text="Check for updates", command=self.check_update).pack(side="left", padx=4)
         ttk.Label(self, textvariable=self.status, wraplength=640).pack(anchor="w", fill="x", **pad)
         ttk.Label(self, text="Updates are downloaded from this project's GitHub Releases. Game data and keys are never uploaded.", foreground="#555", wraplength=640).pack(anchor="w", padx=12, pady=4)
 
     def save(self):
-        self.settings.update(game_dir=self.game_dir.get().strip(), executable=self.executable.get().strip(), elf=self.elf.get().strip(), firmware=self.firmware.get().strip(), self_command=self.self_command.get().strip(), sdat_command=self.sdat_command.get().strip())
+        self.settings.update(game_dir=self.game_dir.get().strip(), executable=self.executable.get().strip(), elf=self.elf.get().strip(), firmware=self.firmware.get().strip(), self_command=self.self_command.get().strip(), sdat_command=self.sdat_command.get().strip(), toolkit=self.toolkit.get().strip(), project=self.project.get().strip())
         SETTINGS.write_text(json.dumps(self.settings, indent=2), "utf-8")
 
     def choose_folder(self):
@@ -170,6 +173,29 @@ class Launcher(tk.Tk):
             return
         self.status.set(f"Imported savedata {name}. It will be available when the game starts.")
         messagebox.showinfo(APP_NAME, f"Savedata {name} was imported. Start the game to use it.")
+
+    def build_native(self):
+        prepared = pathlib.Path(self.game_dir.get().strip()).parent if self.game_dir.get().strip() else pathlib.Path()
+        if not prepared or not (prepared / "prepare-manifest.json").is_file():
+            messagebox.showerror(APP_NAME, "Prepare an ISO first.")
+            return
+        if not self.toolkit.get().strip():
+            value = filedialog.askdirectory(title="Select the ps3recomp toolkit checkout")
+            if not value: return
+            self.toolkit.set(value)
+        if not self.project.get().strip():
+            value = filedialog.askdirectory(title="Select the game project checkout")
+            if not value: return
+            self.project.set(value)
+        self.save(); self.status.set("Lifting PPU/SPU code and compiling the native game…")
+        try:
+            binary = lift_and_build(prepared, pathlib.Path(self.toolkit.get()), pathlib.Path(self.project.get()))
+        except (PipelineError, OSError, ValueError) as exc:
+            self.status.set("Native build failed.")
+            messagebox.showerror(APP_NAME, str(exc)); return
+        self.executable.set(str(binary)); self.save()
+        self.status.set("Native Windows game build completed.")
+        messagebox.showinfo(APP_NAME, f"Build completed:\n{binary}")
 
     def play(self):
         exe = pathlib.Path(self.executable.get().strip())

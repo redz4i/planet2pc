@@ -99,14 +99,67 @@ def prepare(iso: pathlib.Path, firmware: pathlib.Path, out: pathlib.Path,
         return manifest
 
 
+def _toolkit_script(toolkit: pathlib.Path, name: str) -> pathlib.Path:
+    path = toolkit / "tools" / name
+    if not path.is_file():
+        raise PipelineError(f"Toolkit script is missing: {path}")
+    return path
+
+
+def lift_and_build(prepared: pathlib.Path, toolkit: pathlib.Path,
+                   project: pathlib.Path, jobs: int = 2) -> pathlib.Path:
+    """Run the repository's PPU/SPU generation and CMake build stages."""
+    prepared = prepared.resolve(); toolkit = toolkit.resolve(); project = project.resolve()
+    manifest_path = prepared / "prepare-manifest.json"
+    if not manifest_path.is_file(): raise PipelineError("Run ISO preparation before building")
+    manifest = json.loads(manifest_path.read_text("utf-8"))
+    elf = pathlib.Path(manifest["elf"]); game = pathlib.Path(manifest["game_root"])
+    if not elf.is_file(): raise PipelineError(f"Prepared ELF is missing: {elf}")
+    python = os.environ.get("PYTHON", "python")
+    lift = prepared / "lift"; recompiled = prepared / "recompiled"; spu = prepared / "spu"
+    lift.mkdir(exist_ok=True); recompiled.mkdir(exist_ok=True); (spu / "images").mkdir(parents=True, exist_ok=True)
+    def run(args, label):
+        try: result = subprocess.run(args, cwd=str(project), text=True, capture_output=True, check=False)
+        except OSError as exc: raise PipelineError(f"Could not start {label}: {exc}") from exc
+        if result.returncode: raise PipelineError(f"{label} failed ({result.returncode}):\n{(result.stderr or result.stdout)[-3000:]}")
+    functions = lift / "lbp2.functions.json"; imports = lift / "lbp2.imports.json"
+    run([python, str(_toolkit_script(toolkit, "ppu_loader.py")), str(elf), "-o", str(lift)], "PPU analysis")
+    run([python, str(_toolkit_script(toolkit, "ppu_lifter.py")), str(elf), "--functions", str(functions), "--hle-stubs", str(imports), "--output", str(recompiled), "--jobs", str(max(1, jobs))], "PPU lifting")
+    patch_stubs = project / "patch_stubs.py"
+    if patch_stubs.is_file(): run([python, str(patch_stubs)], "import stub patching")
+    run([python, str(_toolkit_script(toolkit, "extract_spu_images.py")), str(elf), "-o", str(spu / "images")], "SPU image extraction")
+    run([python, str(_toolkit_script(toolkit, "build_spu_workloads.py")), "--images", str(spu / "images"), "--lifted", str(spu), "--out", str(spu / "spu_workloads.c"), "--register-fn", "port_spu_register_all", "--constructor"], "SPU lifting")
+    sdat = game / "PS3_GAME" / "USRDIR" / "data.sdat.dec"
+    if sdat.is_file():
+        run([python, str(_toolkit_script(toolkit, "extract_jobmods.py")), "--usrdir", str(game / "PS3_GAME" / "USRDIR"), "--sdat", str(sdat), "--out", str(spu / "jobmods")], "job module extraction")
+        run([python, str(_toolkit_script(toolkit, "lift_jobmods.py")), "--jobmods", str(spu / "jobmods"), "--out", str(spu), "--register", str(spu / "jobmods_register.c")], "job module lifting")
+    build = prepared / "build"
+    cmake = shutil.which("cmake") or "cmake"
+    run([cmake, "-S", str(project / "project"), "-B", str(build), "-G", "Ninja", f"-DPS3RECOMP_DIR={toolkit}", f"-DRECOMP_DIR={recompiled}", f"-DSPU_DIR={spu}"], "CMake configure")
+    run([cmake, "--build", str(build), "--parallel", str(max(1, jobs))], "native build")
+    binary = build / ("lbp2_recomp.exe" if os.name == "nt" else "lbp2_recomp")
+    if not binary.is_file(): raise PipelineError(f"Build completed but executable was not found: {binary}")
+    manifest["build"] = str(build); manifest["executable"] = str(binary)
+    manifest_path.write_text(json.dumps(manifest, indent=2), "utf-8")
+    return binary
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Prepare a user-owned LBP2 ISO locally")
     ap.add_argument("iso", type=pathlib.Path); ap.add_argument("firmware", type=pathlib.Path)
     ap.add_argument("output", type=pathlib.Path); ap.add_argument("--self-command", required=True)
     ap.add_argument("--sdat-command", required=True)
+    ap.add_argument("--build", action="store_true")
+    ap.add_argument("--toolkit", type=pathlib.Path)
+    ap.add_argument("--project", type=pathlib.Path)
+    ap.add_argument("--jobs", type=int, default=2)
     args = ap.parse_args()
     try:
-        print(json.dumps(prepare(args.iso, args.firmware, args.output, args.self_command, args.sdat_command), indent=2))
+        manifest = prepare(args.iso, args.firmware, args.output, args.self_command, args.sdat_command)
+        if args.build:
+            if not args.toolkit or not args.project: raise PipelineError("--build requires --toolkit and --project")
+            manifest["executable"] = str(lift_and_build(args.output, args.toolkit, args.project, args.jobs))
+        print(json.dumps(manifest, indent=2))
     except PipelineError as exc:
         print(f"error: {exc}", file=os.sys.stderr); return 1
     return 0
