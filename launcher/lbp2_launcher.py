@@ -76,8 +76,11 @@ class Launcher(tk.Tk):
         self.toolkit = tk.StringVar(value=self.settings.get("toolkit", ""))
         self.project = tk.StringVar(value=self.settings.get("project", ""))
         bundled_scetool = bundled_path("tools/scetool.exe")
+        bundled_sdat = bundled_path("tools/make_npdata.exe")
         if not self.self_command.get() and bundled_scetool.is_file():
             self.self_command.set(f'"{bundled_scetool}" -d "{{input}}" "{{output}}"')
+        if not self.sdat_command.get() and bundled_sdat.is_file():
+            self.sdat_command.set(f'"{bundled_sdat}" -d "{{input}}" "{{output}}" 0')
         self.status = tk.StringVar(value="Ready. Select a local build or prepare one from your own game files.")
         self._make_ui()
         self.after(500, self.check_update)

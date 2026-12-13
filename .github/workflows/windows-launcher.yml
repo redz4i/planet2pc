@@ -19,7 +19,7 @@ jobs:
       - name: Install packager
         run: python -m pip install pyinstaller
       - name: Build standalone launcher
-        run: pyinstaller --noconfirm --clean --onefile --windowed --add-binary "launcher/tools/scetool.exe;tools" --name LBP2RecompLauncher launcher/lbp2_launcher.py
+        run: pyinstaller --noconfirm --clean --onefile --windowed --add-binary "launcher/tools/scetool.exe;tools" --add-binary "launcher/tools/make_npdata.exe;tools" --name LBP2RecompLauncher launcher/lbp2_launcher.py
       - name: Create checksum
         shell: pwsh
         run: (Get-FileHash dist/LBP2RecompLauncher.exe -Algorithm SHA256).Hash.ToLower() + '  LBP2RecompLauncher.exe' | Set-Content dist/LBP2RecompLauncher.exe.sha256 -NoNewline
