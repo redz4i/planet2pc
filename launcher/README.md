@@ -34,3 +34,18 @@ pyinstaller --noconfirm --clean --onefile --windowed --name LBP2RecompLauncher l
 
 To publish, push a `launcher-v*` tag. The Actions workflow builds the Windows
 executable and attaches it, plus its SHA-256 sidecar, to the GitHub release.
+
+## ISO preparation
+
+The launcher can extract a user-owned ISO and run user-selected decryptors. Set
+an extracted PS3 firmware/key directory containing `dev_flash` or `keys`, then
+provide command templates for the SELF and SDAT tools. Templates may use
+`{input}`, `{output}`, `{firmware}`, and `{keys}`. For example, a local helper
+can receive the input and output paths without the launcher knowing its private
+key format. The launcher records `prepare-manifest.json` and refuses to replace
+an existing preparation directory.
+
+The launcher does not contain PS3 firmware keys or a retail decryption key. A
+firmware PUP must first be installed/extracted by a compatible local tool, and
+the selected decryptors must be able to use that installation. `7z`/`7zz` must
+also be available on PATH for ISO extraction.
