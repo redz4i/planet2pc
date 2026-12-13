@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import webbrowser
 import urllib.error
 import urllib.request
 import zipfile
@@ -26,6 +27,7 @@ OWNER = "redz4i"
 REPOSITORY = "planet2pc"
 API = f"https://api.github.com/repos/{OWNER}/{REPOSITORY}/releases/latest"
 APP_NAME = "LBP2 Recomp Launcher"
+VS_DOWNLOAD_URL = "https://visualstudio.microsoft.com/downloads/"
 USER_DIR = pathlib.Path(os.environ.get("LOCALAPPDATA", pathlib.Path.home())) / "LBP2Recomp"
 SETTINGS = USER_DIR / "launcher.json"
 
@@ -109,6 +111,7 @@ class Launcher(tk.Tk):
         ttk.Button(buttons, text="Play", command=self.play).pack(side="left", padx=4)
         ttk.Button(buttons, text="Import savedata…", command=self.import_savedata).pack(side="left", padx=4)
         ttk.Button(buttons, text="Build native game", command=self.build_native).pack(side="left", padx=4)
+        ttk.Button(buttons, text="Check Windows tools", command=self.check_windows_tools).pack(side="left", padx=4)
         ttk.Button(buttons, text="Prepare from ISO…", command=self.prepare_iso).pack(side="left", padx=4)
         ttk.Button(buttons, text="Check for updates", command=self.check_update).pack(side="left", padx=4)
         ttk.Label(self, textvariable=self.status, wraplength=640).pack(anchor="w", fill="x", **pad)
@@ -228,6 +231,28 @@ class Launcher(tk.Tk):
             subprocess.Popen([str(exe), str(elf)], cwd=str(game), env=env)
         except OSError as exc:
             messagebox.showerror(APP_NAME, f"Could not start the game:\n{exc}")
+
+    def check_windows_tools(self):
+        if os.name != "nt":
+            messagebox.showinfo(APP_NAME, "This check is for the Windows launcher. The current host is not Windows.")
+            return
+        found = {name: shutil.which(name) for name in ("cmake", "ninja", "clang-cl", "cl")}
+        vswhere = shutil.which("vswhere")
+        if vswhere:
+            try:
+                result = subprocess.run([vswhere, "-latest", "-products", "*", "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath"], capture_output=True, text=True, check=False)
+                if result.returncode == 0 and result.stdout.strip():
+                    found["Visual Studio"] = result.stdout.strip().splitlines()[0]
+            except OSError:
+                pass
+        missing = [name for name in ("Visual Studio", "cmake", "ninja") if not found.get(name)]
+        lines = [f"{name}: {path or 'not found'}" for name, path in found.items()]
+        if missing:
+            lines.append("\nInstall Visual Studio Community or Build Tools with the Desktop C++ workload.")
+            if messagebox.askyesno(APP_NAME, "\n".join(lines) + "\n\nOpen the official Microsoft download page?"):
+                webbrowser.open(VS_DOWNLOAD_URL)
+        else:
+            messagebox.showinfo(APP_NAME, "Windows build tools detected:\n" + "\n".join(lines))
 
     def prepare_iso(self):
         iso = filedialog.askopenfilename(title="Select your legally obtained Special Edition ISO", filetypes=[("PS3 disc image", "*.iso"), ("All files", "*.*")])
