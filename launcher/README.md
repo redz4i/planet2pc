@@ -49,3 +49,10 @@ The launcher does not contain PS3 firmware keys or a retail decryption key. A
 firmware PUP must first be installed/extracted by a compatible local tool, and
 the selected decryptors must be able to use that installation. `7z`/`7zz` must
 also be available on PATH for ISO extraction.
+
+The Windows release bundles the GPLv2 scetool executable and source under
+`third_party/scetool`. It is selected automatically for SELF decryption. Scetool
+still needs the user’s local key database and loader curves; the selected
+firmware directory is exposed through the `PS3` environment variable. SDAT
+decryption remains a separate user-provided tool because scetool does not
+decrypt game SDATA archives.

@@ -30,6 +30,11 @@ USER_DIR = pathlib.Path(os.environ.get("LOCALAPPDATA", pathlib.Path.home())) / "
 SETTINGS = USER_DIR / "launcher.json"
 
 
+def bundled_path(relative: str) -> pathlib.Path:
+    root = pathlib.Path(getattr(sys, "_MEIPASS", pathlib.Path(__file__).resolve().parent))
+    return root / relative
+
+
 def request(url: str, *, accept: str = "application/vnd.github+json"):
     req = urllib.request.Request(url, headers={"User-Agent": "LBP2RecompLauncher/1", "Accept": accept})
     with urllib.request.urlopen(req, timeout=30) as response:
@@ -70,6 +75,9 @@ class Launcher(tk.Tk):
         self.sdat_command = tk.StringVar(value=self.settings.get("sdat_command", ""))
         self.toolkit = tk.StringVar(value=self.settings.get("toolkit", ""))
         self.project = tk.StringVar(value=self.settings.get("project", ""))
+        bundled_scetool = bundled_path("tools/scetool.exe")
+        if not self.self_command.get() and bundled_scetool.is_file():
+            self.self_command.set(f'"{bundled_scetool}" -d "{{input}}" "{{output}}"')
         self.status = tk.StringVar(value="Ready. Select a local build or prepare one from your own game files.")
         self._make_ui()
         self.after(500, self.check_update)

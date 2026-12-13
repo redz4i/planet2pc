@@ -46,7 +46,12 @@ def _command(template: str, values: dict[str, str]) -> list[str]:
 def _run(template: str, values: dict[str, str], label: str) -> None:
     command = _command(template, values)
     try:
-        result = subprocess.run(command, text=True, capture_output=True, check=False)
+        env = os.environ.copy()
+        # scetool searches its key database below PS3/data. Supplying the
+        # selected firmware directory this way keeps the key files local.
+        if values.get("firmware"):
+            env["PS3"] = values["firmware"]
+        result = subprocess.run(command, text=True, capture_output=True, check=False, env=env)
     except OSError as exc:
         raise PipelineError(f"Could not start {label}: {exc}") from exc
     if result.returncode:
