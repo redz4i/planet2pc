@@ -86,6 +86,7 @@ class Launcher(tk.Tk):
         buttons = ttk.Frame(self)
         buttons.pack(fill="x", **pad)
         ttk.Button(buttons, text="Play", command=self.play).pack(side="left", padx=4)
+        ttk.Button(buttons, text="Import savedata…", command=self.import_savedata).pack(side="left", padx=4)
         ttk.Button(buttons, text="Prepare from ISO…", command=self.prepare_info).pack(side="left", padx=4)
         ttk.Button(buttons, text="Check for updates", command=self.check_update).pack(side="left", padx=4)
         ttk.Label(self, textvariable=self.status, wraplength=640).pack(anchor="w", fill="x", **pad)
@@ -115,6 +116,47 @@ class Launcher(tk.Tk):
             self.elf.set(value)
             self.save()
 
+    @staticmethod
+    def _locate_save(selected: pathlib.Path) -> pathlib.Path | None:
+        """Accept either one save folder or a PS3/SAVEDATA parent folder."""
+        if (selected / "PARAM.SFO").is_file():
+            return selected
+        candidates = list(selected.glob("PS3/SAVEDATA/*/PARAM.SFO"))
+        if not candidates:
+            candidates = list(selected.glob("*/SAVEDATA/*/PARAM.SFO"))
+        return candidates[0].parent if candidates else None
+
+    def import_savedata(self):
+        selected = filedialog.askdirectory(title="Choose a PS3 save folder or PS3/SAVEDATA parent")
+        if not selected:
+            return
+        source = self._locate_save(pathlib.Path(selected))
+        if source is None:
+            messagebox.showerror(APP_NAME, "No save folder containing PARAM.SFO was found.")
+            return
+        game = pathlib.Path(self.game_dir.get().strip())
+        if not game.is_dir():
+            messagebox.showerror(APP_NAME, "Choose the installed game folder first.")
+            return
+        name = source.name
+        destinations = [
+            game / "gamedata" / "dev_hdd0" / "home" / "00000001" / "savedata" / name,
+            game / "hdd0" / "home" / "00000001" / "savedata" / name,
+        ]
+        existing = [d for d in destinations if d.exists()]
+        if existing:
+            messagebox.showwarning(APP_NAME, f"Savedata {name} already exists. Nothing was overwritten.")
+            return
+        try:
+            for destination in destinations:
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(source, destination)
+        except OSError as exc:
+            messagebox.showerror(APP_NAME, f"Savedata import failed:\n{exc}")
+            return
+        self.status.set(f"Imported savedata {name}. It will be available when the game starts.")
+        messagebox.showinfo(APP_NAME, f"Savedata {name} was imported. Start the game to use it.")
+
     def play(self):
         exe = pathlib.Path(self.executable.get().strip())
         game = pathlib.Path(self.game_dir.get().strip()) if self.game_dir.get().strip() else exe.parent
@@ -129,6 +171,9 @@ class Launcher(tk.Tk):
         try:
             env = os.environ.copy()
             env["PS3_VFS_ROOT"] = str(game)
+            env["PS3_HDD0_ROOT"] = str(game / "hdd0")
+            env["PS3_HDD1_ROOT"] = str(game / "hdd1")
+            env["PS3_GAMEDATA_ROOT"] = str(game / "gamedata")
             subprocess.Popen([str(exe), str(elf)], cwd=str(game), env=env)
         except OSError as exc:
             messagebox.showerror(APP_NAME, f"Could not start the game:\n{exc}")
