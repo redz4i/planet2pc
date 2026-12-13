@@ -15,6 +15,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import sys
 
 
 class PipelineError(RuntimeError):
@@ -60,6 +61,10 @@ def _run(template: str, values: dict[str, str], label: str) -> None:
 
 
 def _seven_zip() -> str:
+    bundled_root = pathlib.Path(getattr(sys, "_MEIPASS", pathlib.Path(__file__).resolve().parent))
+    for bundled in (bundled_root / "tools" / "7zz.exe", bundled_root / "tools" / "7z.exe"):
+        if bundled.is_file():
+            return str(bundled)
     for name in ("7z", "7z.exe", "7zz"):
         found = shutil.which(name)
         if found:
