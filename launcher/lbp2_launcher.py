@@ -1,0 +1,193 @@
+"""Windows launcher and release updater for the LBP2 recomp.
+
+The launcher intentionally ships no title executable, disc data, lifted code, or keys.
+Those are built locally from files supplied by the player.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import urllib.error
+import urllib.request
+import zipfile
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+OWNER = "redz4i"
+REPOSITORY = "planet2pc"
+API = f"https://api.github.com/repos/{OWNER}/{REPOSITORY}/releases/latest"
+APP_NAME = "LBP2 Recomp Launcher"
+USER_DIR = pathlib.Path(os.environ.get("LOCALAPPDATA", pathlib.Path.home())) / "LBP2Recomp"
+SETTINGS = USER_DIR / "launcher.json"
+
+
+def request(url: str, *, accept: str = "application/vnd.github+json"):
+    req = urllib.request.Request(url, headers={"User-Agent": "LBP2RecompLauncher/1", "Accept": accept})
+    with urllib.request.urlopen(req, timeout=30) as response:
+        return response.read()
+
+
+def sha256(path: pathlib.Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def safe_member(root: pathlib.Path, name: str) -> pathlib.Path:
+    dest = (root / pathlib.PurePosixPath(name)).resolve()
+    if dest != root.resolve() and root.resolve() not in dest.parents:
+        raise ValueError(f"Unsafe archive path: {name}")
+    return dest
+
+
+class Launcher(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title(APP_NAME)
+        self.geometry("680x440")
+        self.minsize(600, 400)
+        USER_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            self.settings = json.loads(SETTINGS.read_text("utf-8"))
+        except (OSError, ValueError):
+            self.settings = {}
+        self.game_dir = tk.StringVar(value=self.settings.get("game_dir", ""))
+        self.executable = tk.StringVar(value=self.settings.get("executable", ""))
+        self.elf = tk.StringVar(value=self.settings.get("elf", ""))
+        self.status = tk.StringVar(value="Ready. Select a local build or prepare one from your own game files.")
+        self._make_ui()
+        self.after(500, self.check_update)
+
+    def _make_ui(self):
+        pad = {"padx": 12, "pady": 7}
+        ttk.Label(self, text="LittleBigPlanet 2 · Special Edition", font=("Segoe UI", 16, "bold")).pack(anchor="w", **pad)
+        ttk.Label(self, text="Your disc and locally built game files stay on this PC.", foreground="#555").pack(anchor="w", padx=12)
+        box = ttk.LabelFrame(self, text="Installed game")
+        box.pack(fill="x", **pad)
+        ttk.Label(box, text="Game folder").grid(row=0, column=0, sticky="w", padx=8, pady=6)
+        ttk.Entry(box, textvariable=self.game_dir).grid(row=0, column=1, sticky="ew", padx=8, pady=6)
+        ttk.Button(box, text="Browse…", command=self.choose_folder).grid(row=0, column=2, padx=8, pady=6)
+        ttk.Label(box, text="Game executable").grid(row=1, column=0, sticky="w", padx=8, pady=6)
+        ttk.Entry(box, textvariable=self.executable).grid(row=1, column=1, sticky="ew", padx=8, pady=6)
+        ttk.Button(box, text="Browse…", command=self.choose_exe).grid(row=1, column=2, padx=8, pady=6)
+        ttk.Label(box, text="Decrypted ELF").grid(row=2, column=0, sticky="w", padx=8, pady=6)
+        ttk.Entry(box, textvariable=self.elf).grid(row=2, column=1, sticky="ew", padx=8, pady=6)
+        ttk.Button(box, text="Browse…", command=self.choose_elf).grid(row=2, column=2, padx=8, pady=6)
+        box.columnconfigure(1, weight=1)
+        buttons = ttk.Frame(self)
+        buttons.pack(fill="x", **pad)
+        ttk.Button(buttons, text="Play", command=self.play).pack(side="left", padx=4)
+        ttk.Button(buttons, text="Prepare from ISO…", command=self.prepare_info).pack(side="left", padx=4)
+        ttk.Button(buttons, text="Check for updates", command=self.check_update).pack(side="left", padx=4)
+        ttk.Label(self, textvariable=self.status, wraplength=640).pack(anchor="w", fill="x", **pad)
+        ttk.Label(self, text="Updates are downloaded from this project's GitHub Releases. Game data and keys are never uploaded.", foreground="#555", wraplength=640).pack(anchor="w", padx=12, pady=4)
+
+    def save(self):
+        self.settings.update(game_dir=self.game_dir.get().strip(), executable=self.executable.get().strip(), elf=self.elf.get().strip())
+        SETTINGS.write_text(json.dumps(self.settings, indent=2), "utf-8")
+
+    def choose_folder(self):
+        value = filedialog.askdirectory(title="Select the locally prepared game folder")
+        if value:
+            self.game_dir.set(value)
+            self.save()
+
+    def choose_exe(self):
+        value = filedialog.askopenfilename(title="Select the locally built game", filetypes=[("Windows executable", "*.exe"), ("All files", "*.*")])
+        if value:
+            self.executable.set(value)
+            if not self.game_dir.get():
+                self.game_dir.set(str(pathlib.Path(value).parent))
+            self.save()
+
+    def choose_elf(self):
+        value = filedialog.askopenfilename(title="Select your decrypted game ELF", filetypes=[("ELF files", "*.elf"), ("All files", "*.*")])
+        if value:
+            self.elf.set(value)
+            self.save()
+
+    def play(self):
+        exe = pathlib.Path(self.executable.get().strip())
+        game = pathlib.Path(self.game_dir.get().strip()) if self.game_dir.get().strip() else exe.parent
+        if not exe.is_file():
+            messagebox.showerror(APP_NAME, "Choose a locally built lbp2_recomp.exe first.")
+            return
+        elf = pathlib.Path(self.elf.get().strip())
+        if not elf.is_file():
+            messagebox.showerror(APP_NAME, "Select the matching decrypted ELF used to build this game.")
+            return
+        self.save()
+        try:
+            env = os.environ.copy()
+            env["PS3_VFS_ROOT"] = str(game)
+            subprocess.Popen([str(exe), str(elf)], cwd=str(game), env=env)
+        except OSError as exc:
+            messagebox.showerror(APP_NAME, f"Could not start the game:\n{exc}")
+
+    def prepare_info(self):
+        iso = filedialog.askopenfilename(title="Select your legally obtained Special Edition ISO", filetypes=[("PS3 disc image", "*.iso"), ("All files", "*.*")])
+        if not iso:
+            return
+        messagebox.showinfo("Prepare a local build", "The ISO is not uploaded or modified. A retail ISO alone is not enough for the recomp build: you must also provide a decrypted EBOOT ELF and decrypted data.sdat, plus the Windows build tools. Retail SELF decryption needs your own legally obtained keys/tooling.\n\nThis launcher release does not contain game code or decryption keys. The ISO was selected at:\n" + iso)
+        self.status.set("ISO selected. The automated retail decryption/lift/build pipeline is not yet available in this launcher.")
+
+    def check_update(self):
+        self.status.set("Checking GitHub Releases…")
+        threading.Thread(target=self._update_worker, daemon=True).start()
+
+    def _update_worker(self):
+        try:
+            release = json.loads(request(API))
+            assets = {item["name"]: item for item in release.get("assets", [])}
+            exe_asset = assets.get("LBP2RecompLauncher.exe")
+            checksum_asset = assets.get("LBP2RecompLauncher.exe.sha256")
+            if not exe_asset or not checksum_asset:
+                message = f"Latest GitHub release: {release.get('tag_name', 'unknown')}. No launcher asset and SHA-256 pair has been published yet."
+                self.after(0, lambda message=message: self.status.set(message))
+                return
+            if not getattr(sys, "frozen", False):
+                self.after(0, lambda: self.status.set(f"Launcher source is running. Latest release: {release.get('tag_name', 'unknown')}"))
+                return
+            local = pathlib.Path(sys.executable)
+            # Compare a release-provided SHA256 sidecar before offering an update.
+            with tempfile.TemporaryDirectory(prefix="lbp2-update-") as td:
+                expected = request(checksum_asset["browser_download_url"]).decode("ascii").split()[0].lower()
+                candidate = pathlib.Path(td) / "LBP2RecompLauncher.exe"
+                candidate.write_bytes(request(exe_asset["browser_download_url"], accept="application/octet-stream"))
+                if sha256(candidate) != expected:
+                    raise ValueError("The downloaded launcher did not match its release SHA-256.")
+                if sha256(local) == expected:
+                    self.after(0, lambda: self.status.set(f"Launcher is up to date ({release.get('tag_name', '')})."))
+                    return
+                staged = USER_DIR / "LBP2RecompLauncher.new.exe"
+                shutil.copy2(candidate, staged)
+            self.after(0, lambda: self._offer_update(staged, release.get("tag_name", "latest")))
+        except Exception as exc:
+            message = f"Update check failed: {exc}"
+            self.after(0, lambda message=message: self.status.set(message))
+
+    def _offer_update(self, staged: pathlib.Path, tag: str):
+        self.status.set(f"Update {tag} is ready.")
+        if messagebox.askyesno(APP_NAME, f"Install launcher update {tag} and restart?"):
+            # Keep the managed copy under LocalAppData so updates work even when
+            # the first run was launched from Downloads or a protected folder.
+            current = USER_DIR / "LBP2RecompLauncher.exe"
+            script = USER_DIR / "update-launcher.cmd"
+            script.write_text(f'@echo off\r\ntimeout /t 2 /nobreak >nul\r\ncopy /y "{staged}" "{current}" >nul\r\nstart "" "{current}"\r\ndel "%~f0"\r\n', encoding="utf-8")
+            subprocess.Popen(["cmd.exe", "/c", str(script)], creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            self.destroy()
+        else:
+            self.status.set("Launcher update downloaded and staged; install it later by checking again.")
+
+
+if __name__ == "__main__":
+    Launcher().mainloop()

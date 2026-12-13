@@ -1,0 +1,32 @@
+name: Windows launcher
+
+on:
+  push:
+    tags: ["launcher-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install packager
+        run: python -m pip install pyinstaller
+      - name: Build standalone launcher
+        run: pyinstaller --noconfirm --clean --onefile --windowed --name LBP2RecompLauncher launcher/lbp2_launcher.py
+      - name: Create checksum
+        shell: pwsh
+        run: (Get-FileHash dist/LBP2RecompLauncher.exe -Algorithm SHA256).Hash.ToLower() + '  LBP2RecompLauncher.exe' | Set-Content dist/LBP2RecompLauncher.exe.sha256 -NoNewline
+      - name: Publish tagged release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/LBP2RecompLauncher.exe
+            dist/LBP2RecompLauncher.exe.sha256
