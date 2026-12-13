@@ -54,5 +54,7 @@ The Windows release bundles the GPLv2 scetool executable and source under
 `third_party/scetool`. It is selected automatically for SELF decryption. Scetool
 still needs the user’s local key database and loader curves; the selected
 firmware directory is exposed through the `PS3` environment variable. SDAT
-decryption remains a separate user-provided tool because scetool does not
-decrypt game SDATA archives.
+The release also bundles `make_npdata.exe` and its source under
+`third_party/make_npdata`. It is selected automatically for SDAT decryption in
+mode `0`, which derives the SDAT key from the file header. A different NPDRM
+mode can still be supplied through the command template.
