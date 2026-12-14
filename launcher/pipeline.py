@@ -60,9 +60,92 @@ def _run(template: str, values: dict[str, str], label: str) -> None:
         raise PipelineError(f"{label} failed with exit code {result.returncode}.\n{detail}")
 
 
+def _install_root() -> pathlib.Path:
+    """Directory holding bundled tools: PyInstaller's _MEIPASS or this file's folder."""
+    return pathlib.Path(getattr(sys, "_MEIPASS", pathlib.Path(__file__).resolve().parent))
+
+
+def _bundled(relative: str) -> pathlib.Path | None:
+    candidate = _install_root() / relative
+    return candidate if candidate.is_file() else None
+
+
+def cmake_executable() -> str:
+    """The bundled CMake build first, so a user does not need CMake installed."""
+    bundled = _bundled("tools/cmake/bin/cmake.exe") or _bundled("tools/cmake/cmake.exe")
+    if bundled is not None:
+        return str(bundled)
+    return shutil.which("cmake") or ""
+
+
+def ninja_executable() -> str:
+    """The bundled Ninja build first, falling back to PATH."""
+    bundled = _bundled("tools/ninja/ninja.exe") or _bundled("tools/ninja/ninja")
+    if bundled is not None:
+        return str(bundled)
+    return shutil.which("ninja") or ""
+
+
+_MSVC_ENV: dict[str, str] | None = None
+
+
+def msvc_environment() -> dict[str, str]:
+    """The environment `vcvars64.bat` would set, or {} when Visual Studio is absent.
+
+    Ninja needs cl.exe, link.exe and the Windows SDK include/lib paths. Those
+    only exist inside a Visual Studio developer prompt, so ask vswhere for the
+    installation and read the variables its script exports instead of requiring
+    the user to open one. The result is cached for the life of the process.
+    """
+    global _MSVC_ENV
+    if _MSVC_ENV is not None:
+        return _MSVC_ENV
+    _MSVC_ENV = {}
+    if os.name != "nt":
+        return _MSVC_ENV
+    vswhere = shutil.which("vswhere")
+    if not vswhere:
+        candidate = pathlib.Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
+        vswhere = str(candidate) if candidate.is_file() else ""
+    if not vswhere:
+        return _MSVC_ENV
+    try:
+        probe = subprocess.run(
+            [vswhere, "-latest", "-products", "*",
+             "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+             "-property", "installationPath"],
+            capture_output=True, text=True, check=False)
+    except OSError:
+        return _MSVC_ENV
+    install = probe.stdout.strip().splitlines()[0] if probe.returncode == 0 and probe.stdout.strip() else ""
+    script = pathlib.Path(install) / "VC" / "Auxiliary" / "Build" / "vcvars64.bat"
+    if not install or not script.is_file():
+        return _MSVC_ENV
+    try:
+        exported = subprocess.run(["cmd.exe", "/c", f'"{script}" >nul && set'],
+                                  capture_output=True, text=True, errors="replace", check=False)
+    except OSError:
+        return _MSVC_ENV
+    for line in exported.stdout.splitlines():
+        name, separator, value = line.partition("=")
+        if separator and name:
+            _MSVC_ENV[name] = value
+    return _MSVC_ENV
+
+
+def _windows_compiler_available(env: dict[str, str]) -> bool:
+    """True when some C++ compiler can be reached from this environment."""
+    if env.get("CMAKE_CXX_COMPILER") or env.get("CXX"):
+        return True
+    if env.get("VCINSTALLDIR"):
+        return True
+    search_path = env.get("PATH", "")
+    return bool(shutil.which("cl", path=search_path) or shutil.which("clang-cl", path=search_path)
+                or shutil.which("clang++", path=search_path) or shutil.which("g++", path=search_path))
+
+
 def _seven_zip() -> str:
-    bundled_root = pathlib.Path(getattr(sys, "_MEIPASS", pathlib.Path(__file__).resolve().parent))
-    for bundled in (bundled_root / "tools" / "7zz.exe", bundled_root / "tools" / "7z.exe"):
+    for bundled in (_install_root() / "tools" / "7zz.exe", _install_root() / "tools" / "7z.exe"):
         if bundled.is_file():
             return str(bundled)
     for name in ("7z", "7z.exe", "7zz"):
@@ -126,10 +209,12 @@ def lift_and_build(prepared: pathlib.Path, toolkit: pathlib.Path,
     elf = pathlib.Path(manifest["elf"]); game = pathlib.Path(manifest["game_root"])
     if not elf.is_file(): raise PipelineError(f"Prepared ELF is missing: {elf}")
     python = os.environ.get("PYTHON", "python")
+    build_env = os.environ.copy()
+    build_env.update(msvc_environment())
     lift = prepared / "lift"; recompiled = prepared / "recompiled"; spu = prepared / "spu"
     lift.mkdir(exist_ok=True); recompiled.mkdir(exist_ok=True); (spu / "images").mkdir(parents=True, exist_ok=True)
     def run(args, label):
-        try: result = subprocess.run(args, cwd=str(project), text=True, capture_output=True, check=False)
+        try: result = subprocess.run(args, cwd=str(project), text=True, capture_output=True, check=False, env=build_env)
         except OSError as exc: raise PipelineError(f"Could not start {label}: {exc}") from exc
         if result.returncode: raise PipelineError(f"{label} failed ({result.returncode}):\n{(result.stderr or result.stdout)[-3000:]}")
     functions = lift / "lbp2.functions.json"; imports = lift / "lbp2.imports.json"
@@ -144,10 +229,27 @@ def lift_and_build(prepared: pathlib.Path, toolkit: pathlib.Path,
         run([python, str(_toolkit_script(toolkit, "extract_jobmods.py")), "--usrdir", str(game / "PS3_GAME" / "USRDIR"), "--sdat", str(sdat), "--out", str(spu / "jobmods")], "job module extraction")
         run([python, str(_toolkit_script(toolkit, "lift_jobmods.py")), "--jobmods", str(spu / "jobmods"), "--out", str(spu), "--register", str(spu / "jobmods_register.c")], "job module lifting")
     build = prepared / "build"
-    cmake = shutil.which("cmake") or "cmake"
-    run([cmake, "-S", str(project / "project"), "-B", str(build), "-G", "Ninja", f"-DPS3RECOMP_DIR={toolkit}", f"-DRECOMP_DIR={recompiled}", f"-DSPU_DIR={spu}"], "CMake configure")
+    cmake = cmake_executable()
+    if not cmake:
+        raise PipelineError("CMake was not found. Use the Windows launcher, which bundles CMake, or install CMake.")
+    ninja = ninja_executable()
+    generator: list[str] = []
+    if ninja:
+        # Ninja is single-config, so pin Release; MSVC would otherwise build the
+        # generator's default configuration.
+        generator = ["-G", "Ninja", f"-DCMAKE_MAKE_PROGRAM={ninja}", "-DCMAKE_BUILD_TYPE=Release"]
+    else:
+        generator = ["-DCMAKE_BUILD_TYPE=Release"]
+    if os.name == "nt" and not _windows_compiler_available(build_env):
+        raise PipelineError("Visual Studio Build Tools (Desktop C++ workload and Windows SDK) were not found. Install them with the Visual Studio installer, then try again.")
+    run([cmake, "-S", str(project / "project"), "-B", str(build), *generator,
+         f"-DPS3RECOMP_DIR={toolkit}", f"-DRECOMP_DIR={recompiled}", f"-DSPU_DIR={spu}"], "CMake configure")
     run([cmake, "--build", str(build), "--parallel", str(max(1, jobs))], "native build")
-    binary = build / ("lbp2_recomp.exe" if os.name == "nt" else "lbp2_recomp")
+    name = "lbp2_recomp.exe" if os.name == "nt" else "lbp2_recomp"
+    # Multi-config generators (Visual Studio without Ninja) nest the output in
+    # a per-configuration directory.
+    candidates = [build / name] + [build / config / name for config in ("Release", "RelWithDebInfo")]
+    binary = next((path for path in candidates if path.is_file()), candidates[0])
     if not binary.is_file(): raise PipelineError(f"Build completed but executable was not found: {binary}")
     manifest["build"] = str(build); manifest["executable"] = str(binary)
     manifest_path.write_text(json.dumps(manifest, indent=2), "utf-8")

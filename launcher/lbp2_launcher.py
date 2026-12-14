@@ -21,7 +21,7 @@ import zipfile
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-from pipeline import PipelineError, lift_and_build, prepare
+from pipeline import PipelineError, lift_and_build, msvc_environment, prepare
 
 OWNER = "redz4i"
 REPOSITORY = "planet2pc"
@@ -232,27 +232,62 @@ class Launcher(tk.Tk):
         except OSError as exc:
             messagebox.showerror(APP_NAME, f"Could not start the game:\n{exc}")
 
+    @staticmethod
+    def _tool_version(exe: str) -> str:
+        try:
+            result = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=20, check=False)
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        first = (result.stdout or "").strip().splitlines()
+        return first[0].strip() if first else ""
+
     def check_windows_tools(self):
-        if os.name != "nt":
-            messagebox.showinfo(APP_NAME, "This check is for the Windows launcher. The current host is not Windows.")
-            return
-        found = {name: shutil.which(name) for name in ("cmake", "ninja", "clang-cl", "cl")}
-        vswhere = shutil.which("vswhere")
-        if vswhere:
-            try:
-                result = subprocess.run([vswhere, "-latest", "-products", "*", "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath"], capture_output=True, text=True, check=False)
-                if result.returncode == 0 and result.stdout.strip():
-                    found["Visual Studio"] = result.stdout.strip().splitlines()[0]
-            except OSError:
-                pass
-        missing = [name for name in ("Visual Studio", "cmake", "ninja") if not found.get(name)]
-        lines = [f"{name}: {path or 'not found'}" for name, path in found.items()]
+        bundled = {
+            "CMake": bundled_path("tools/cmake/bin/cmake.exe"),
+            "Ninja": bundled_path("tools/ninja/ninja.exe"),
+        }
+        lines = []
+        missing = []
+        for name, path in bundled.items():
+            if path.is_file():
+                version = self._tool_version(str(path))
+                lines.append(f"{name}: bundled ({version or path.name})")
+            else:
+                on_path = shutil.which(name.lower())
+                if on_path:
+                    lines.append(f"{name}: {on_path} ({self._tool_version(on_path) or 'on PATH'})")
+                else:
+                    lines.append(f"{name}: not found")
+                    missing.append(name)
+        compiler = None
+        if os.name == "nt":
+            tools = msvc_environment()
+            compiler = tools.get("VCToolsInstallDir") or ""
+            if compiler:
+                lines.append(f"MSVC: {compiler}")
+            else:
+                vswhere = shutil.which("vswhere")
+                if not vswhere:
+                    candidate = pathlib.Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
+                    vswhere = str(candidate) if candidate.is_file() else ""
+                if vswhere:
+                    try:
+                        result = subprocess.run([vswhere, "-latest", "-products", "*", "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath"], capture_output=True, text=True, check=False)
+                        if result.returncode == 0 and result.stdout.strip():
+                            compiler = result.stdout.strip().splitlines()[0]
+                    except OSError:
+                        pass
+                lines.append(f"Visual Studio: {compiler or 'not found'}")
+            if not compiler:
+                missing.append("Visual Studio")
+        text = "\n".join(lines)
         if missing:
-            lines.append("\nInstall Visual Studio Community or Build Tools with the Desktop C++ workload.")
-            if messagebox.askyesno(APP_NAME, "\n".join(lines) + "\n\nOpen the official Microsoft download page?"):
+            message = (text + "\n\nCMake and Ninja ship inside the launcher. Building the game still needs "
+                       "Visual Studio Build Tools with the Desktop C++ workload and the Windows SDK.")
+            if messagebox.askyesno(APP_NAME, message + "\n\nOpen the official Microsoft download page?"):
                 webbrowser.open(VS_DOWNLOAD_URL)
         else:
-            messagebox.showinfo(APP_NAME, "Windows build tools detected:\n" + "\n".join(lines))
+            messagebox.showinfo(APP_NAME, "Windows build tools detected:\n" + text)
 
     def prepare_iso(self):
         iso = filedialog.askopenfilename(title="Select your legally obtained Special Edition ISO", filetypes=[("PS3 disc image", "*.iso"), ("All files", "*.*")])
