@@ -67,13 +67,16 @@ SHA-256 sidecar to the GitHub release.
 ## ISO preparation
 
 The launcher can extract a user-owned ISO and run the bundled helpers or
-user-selected decryptors. Set an extracted PS3 firmware/key directory containing
-`dev_flash` or `keys`, then provide command templates for the SELF and SDAT
-tools. Templates may use `{input}`, `{output}`, `{firmware}`, and `{keys}`. For
-example, a local helper can receive the input and output paths without the
-launcher knowing its private key format. The launcher records
-`prepare-manifest.json` and refuses to replace an existing preparation directory.
+user-selected decryptors. Set a PS3 firmware/key directory containing
+`dev_flash`, `PS3UPDAT.PUP`, extracted PUP files (such as `update_files.tar` or
+`version.txt`), or `scetool` keys (`keys` or `data/keys`), then provide command
+templates for the SELF and SDAT tools. Templates may use `{input}`, `{output}`,
+`{firmware}`, and `{keys}`. For example, a local helper can receive the input
+and output paths without the launcher knowing its private key format. The
+launcher records `prepare-manifest.json` and refuses to replace an existing
+preparation directory.
 
-The launcher does not contain PS3 firmware keys or a retail decryption key. A
-firmware PUP must first be installed/extracted by a compatible local tool, and
-the selected decryptors must be able to use that installation.
+The launcher does not contain PS3 firmware keys or a retail decryption key. The
+bundled `scetool.exe` requires the user's `keys`, `ldr_curves`, and `vsh_curves`
+files (passed via `PS3` from the detected key directory); a raw or extracted
+`PS3UPDAT.PUP` / `dev_flash` alone does not include those `scetool` key files.

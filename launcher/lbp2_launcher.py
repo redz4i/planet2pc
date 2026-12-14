@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import pathlib
+import shlex
 import shutil
 import subprocess
 import sys
@@ -35,6 +36,25 @@ SETTINGS = USER_DIR / "launcher.json"
 def bundled_path(relative: str) -> pathlib.Path:
     root = pathlib.Path(getattr(sys, "_MEIPASS", pathlib.Path(__file__).resolve().parent))
     return root / relative
+
+
+def _default_bundled_command(bundled: pathlib.Path, template: str) -> str:
+    return template.format(exe=bundled) if bundled.is_file() else ""
+
+
+def _resolve_bundled_command(saved: str, bundled: pathlib.Path, template: str) -> str:
+    """Keep custom commands, but refresh missing PyInstaller _MEIPASS tool paths."""
+    default_cmd = _default_bundled_command(bundled, template)
+    if not saved.strip():
+        return default_cmd
+    if bundled.is_file():
+        try:
+            first = shlex.split(saved, posix=False)[0].strip("\"'")
+        except ValueError:
+            first = ""
+        if first and pathlib.Path(first.replace("\\", "/")).name.lower() == bundled.name.lower() and not pathlib.Path(first).is_file():
+            return default_cmd
+    return saved
 
 
 def request(url: str, *, accept: str = "application/vnd.github+json"):
@@ -73,16 +93,28 @@ class Launcher(tk.Tk):
         self.executable = tk.StringVar(value=self.settings.get("executable", ""))
         self.elf = tk.StringVar(value=self.settings.get("elf", ""))
         self.firmware = tk.StringVar(value=self.settings.get("firmware", ""))
-        self.self_command = tk.StringVar(value=self.settings.get("self_command", ""))
-        self.sdat_command = tk.StringVar(value=self.settings.get("sdat_command", ""))
+        self._default_self_command = _default_bundled_command(
+            bundled_path("tools/scetool.exe"), '"{exe}" -d "{{input}}" "{{output}}"'
+        )
+        self._default_sdat_command = _default_bundled_command(
+            bundled_path("tools/make_npdata.exe"), '"{exe}" -d "{{input}}" "{{output}}" 0'
+        )
+        self.self_command = tk.StringVar(
+            value=_resolve_bundled_command(
+                self.settings.get("self_command", ""),
+                bundled_path("tools/scetool.exe"),
+                '"{exe}" -d "{{input}}" "{{output}}"',
+            )
+        )
+        self.sdat_command = tk.StringVar(
+            value=_resolve_bundled_command(
+                self.settings.get("sdat_command", ""),
+                bundled_path("tools/make_npdata.exe"),
+                '"{exe}" -d "{{input}}" "{{output}}" 0',
+            )
+        )
         self.toolkit = tk.StringVar(value=self.settings.get("toolkit", ""))
         self.project = tk.StringVar(value=self.settings.get("project", ""))
-        bundled_scetool = bundled_path("tools/scetool.exe")
-        bundled_sdat = bundled_path("tools/make_npdata.exe")
-        if not self.self_command.get() and bundled_scetool.is_file():
-            self.self_command.set(f'"{bundled_scetool}" -d "{{input}}" "{{output}}"')
-        if not self.sdat_command.get() and bundled_sdat.is_file():
-            self.sdat_command.set(f'"{bundled_sdat}" -d "{{input}}" "{{output}}" 0')
         self.status = tk.StringVar(value="Ready. Select a local build or prepare one from your own game files.")
         self._make_ui()
         self.after(500, self.check_update)
@@ -118,7 +150,15 @@ class Launcher(tk.Tk):
         ttk.Label(self, text="Updates are downloaded from this project's GitHub Releases. Game data and keys are never uploaded.", foreground="#555", wraplength=640).pack(anchor="w", padx=12, pady=4)
 
     def save(self):
-        self.settings.update(game_dir=self.game_dir.get().strip(), executable=self.executable.get().strip(), elf=self.elf.get().strip(), firmware=self.firmware.get().strip(), self_command=self.self_command.get().strip(), sdat_command=self.sdat_command.get().strip(), toolkit=self.toolkit.get().strip(), project=self.project.get().strip())
+        self_cmd = self.self_command.get().strip()
+        sdat_cmd = self.sdat_command.get().strip()
+        # Do not persist ephemeral PyInstaller _MEIPASS paths across launches.
+        if getattr(sys, "frozen", False):
+            if self_cmd == self._default_self_command:
+                self_cmd = ""
+            if sdat_cmd == self._default_sdat_command:
+                sdat_cmd = ""
+        self.settings.update(game_dir=self.game_dir.get().strip(), executable=self.executable.get().strip(), elf=self.elf.get().strip(), firmware=self.firmware.get().strip(), self_command=self_cmd, sdat_command=sdat_cmd, toolkit=self.toolkit.get().strip(), project=self.project.get().strip())
         SETTINGS.write_text(json.dumps(self.settings, indent=2), "utf-8")
 
     def choose_folder(self):
@@ -142,7 +182,9 @@ class Launcher(tk.Tk):
             self.save()
 
     def choose_firmware(self):
-        value = filedialog.askdirectory(title="Select extracted PS3 firmware/key directory")
+        value = filedialog.askdirectory(
+            title="Select PS3 firmware/key folder (dev_flash, PS3UPDAT.PUP, extracted PUP, or keys)"
+        )
         if value:
             self.firmware.set(value)
             self.save()

@@ -44,20 +44,21 @@ def _command(template: str, values: dict[str, str]) -> list[str]:
     return [a[1:-1] if len(a) >= 2 and a[0] == a[-1] and a[0] in "\"'" else a for a in args]
 
 
-def _run(template: str, values: dict[str, str], label: str) -> None:
+def _run(template: str, values: dict[str, str], label: str) -> str:
     command = _command(template, values)
     try:
         env = os.environ.copy()
-        # scetool searches its key database below PS3/data. Supplying the
-        # selected firmware directory this way keeps the key files local.
-        if values.get("firmware"):
-            env["PS3"] = values["firmware"]
+        # scetool reads keys, ldr_curves, and vsh_curves directly from %PS3%.
+        ps3_dir = values.get("ps3_env") or values.get("firmware")
+        if ps3_dir:
+            env["PS3"] = ps3_dir
         result = subprocess.run(command, text=True, capture_output=True, check=False, env=env)
     except OSError as exc:
         raise PipelineError(f"Could not start {label}: {exc}") from exc
     if result.returncode:
         detail = (result.stderr or result.stdout or "").strip()[-2000:]
         raise PipelineError(f"{label} failed with exit code {result.returncode}.\n{detail}")
+    return (result.stderr or result.stdout or "").strip()
 
 
 def _install_root() -> pathlib.Path:
@@ -155,13 +156,105 @@ def _seven_zip() -> str:
     raise PipelineError("7-Zip is required to extract the ISO and is not on PATH")
 
 
+_EXTRACTED_PUP_MARKERS = frozenset({
+    "update_files.tar",
+    "core_os_package.pkg",
+    "upl.xml.pkg",
+    "ps3swu.self",
+    "version.txt",
+    "dev_flash3",
+})
+
+
+def _find_scetool_keys_dir(root: pathlib.Path) -> pathlib.Path | None:
+    """Locate a directory containing scetool's `keys` file near `root`."""
+    candidates = [root, root / "data", root / "keys", root / "ps3"]
+    try:
+        children = sorted(p for p in root.iterdir() if p.is_dir())
+    except OSError:
+        children = []
+    for child in children:
+        candidates.extend([child, child / "data", child / "keys"])
+    seen: set[pathlib.Path] = set()
+    for candidate in candidates:
+        resolved = candidate.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        if (candidate / "keys").is_file():
+            return candidate
+    return None
+
+
+def _has_pup_or_extracted_firmware(root: pathlib.Path) -> str | None:
+    """Identify a dev_flash, raw PUP, or extracted PUP directory layout."""
+    if root.name.lower() == "dev_flash" and any(root.iterdir()):
+        return "dev_flash"
+    if (root / "dev_flash").is_dir():
+        return "dev_flash"
+    search_dirs = [root, root / "PS3_UPDATE"]
+    try:
+        search_dirs.extend(sorted(p for p in root.iterdir() if p.is_dir()))
+    except OSError:
+        pass
+    for directory in search_dirs:
+        if not directory.is_dir():
+            continue
+        if (directory / "dev_flash").is_dir():
+            return "dev_flash"
+        try:
+            entries = list(directory.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            lower = entry.name.lower()
+            if entry.is_file() and lower.endswith(".pup"):
+                return "pup"
+            if lower in _EXTRACTED_PUP_MARKERS or (lower.startswith("dev_flash") and ".tar" in lower):
+                return "extracted_pup"
+    return None
+
+
+def resolve_firmware_source(firmware: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path | None, str]:
+    """Resolve a user-selected firmware/key path to (firmware_root, keys_dir, kind)."""
+    if not firmware.exists():
+        raise PipelineError(f"Firmware/key path does not exist: {firmware}")
+    if firmware.is_file():
+        lower = firmware.name.lower()
+        if lower.endswith(".pup"):
+            root = firmware.parent
+            return root, _find_scetool_keys_dir(root), "pup"
+        if lower == "keys":
+            return firmware.parent, firmware.parent, "keys"
+        raise PipelineError(
+            f"Select a PS3 firmware/key directory, PS3UPDAT.PUP, or keys file (got {firmware.name})"
+        )
+    keys_dir = _find_scetool_keys_dir(firmware)
+    kind = _has_pup_or_extracted_firmware(firmware)
+    if keys_dir is not None:
+        return firmware, keys_dir, kind or "keys"
+    if kind is not None:
+        return firmware, None, kind
+    raise PipelineError(
+        f"No PS3 firmware or key files were found in {firmware}. "
+        "Select a folder containing dev_flash, PS3UPDAT.PUP, extracted PUP files "
+        "(such as update_files.tar or version.txt), or scetool keys (keys / data/keys)."
+    )
+
+
+def _uses_scetool(template: str, values: dict[str, str]) -> bool:
+    try:
+        args = _command(template, values)
+    except PipelineError:
+        return False
+    return bool(args) and pathlib.Path(args[0]).name.lower().startswith("scetool")
+
+
 def prepare(iso: pathlib.Path, firmware: pathlib.Path, out: pathlib.Path,
             self_command: str, sdat_command: str) -> dict:
     iso = iso.resolve(); firmware = firmware.resolve(); out = out.resolve()
     if not iso.is_file(): raise PipelineError(f"ISO does not exist: {iso}")
-    if not firmware.is_dir(): raise PipelineError(f"Firmware/key directory does not exist: {firmware}")
-    if not (firmware / "dev_flash").exists() and not (firmware / "keys").exists():
-        raise PipelineError("Select an extracted PS3 firmware/key directory containing dev_flash or keys")
+    firmware_root, keys_dir, firmware_kind = resolve_firmware_source(firmware)
     out.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="lbp2-iso-") as td:
         extracted = pathlib.Path(td) / "disc"
@@ -179,15 +272,46 @@ def prepare(iso: pathlib.Path, firmware: pathlib.Path, out: pathlib.Path,
             raise PipelineError(f"Preparation output already contains {game}; choose an empty output folder")
         shutil.copytree(extracted, game)
         target = game / "PS3_GAME" / "USRDIR" / "EBOOT.elf"
-        values = {"input": str(eboot), "output": str(target), "firmware": str(firmware), "keys": str(firmware / "keys")}
-        if info["encrypted"]: _run(self_command, values, "SELF decryptor")
-        else: shutil.copy2(eboot, target)
+        effective_keys = (keys_dir / "keys") if keys_dir is not None else (firmware_root / "keys")
+        values = {
+            "input": str(eboot),
+            "output": str(target),
+            "firmware": str(firmware_root),
+            "keys": str(effective_keys),
+            "ps3_env": str(keys_dir or firmware_root),
+        }
+        if info["encrypted"]:
+            if _uses_scetool(self_command, values) and keys_dir is None:
+                raise PipelineError(
+                    f"Found PS3 firmware ({firmware_kind}) at {firmware_root}, but bundled scetool "
+                    "requires scetool's key database (keys, ldr_curves, vsh_curves) to decrypt "
+                    "a retail EBOOT.BIN. Sony's PS3UPDAT.PUP and dev_flash do not contain those "
+                    f"key files. Place keys, ldr_curves, and vsh_curves in {firmware_root} "
+                    f"(or {firmware_root / 'data'}), or supply a custom SELF decryptor."
+                )
+            output = _run(self_command, values, "SELF decryptor")
+            if not target.is_file() or target.stat().st_size < 4 or target.read_bytes()[:4] != b"\x7fELF":
+                detail = f"\n{output[-2000:]}" if output else ""
+                raise PipelineError(f"SELF decryptor did not produce a valid ELF at {target}.{detail}")
+        else:
+            shutil.copy2(eboot, target)
         sdat = game / "PS3_GAME" / "USRDIR" / "data.sdat"
         dec = game / "PS3_GAME" / "USRDIR" / "data.sdat.dec"
         if sdat.is_file():
-            _run(sdat_command, {**values, "input": str(sdat), "output": str(dec)}, "SDAT decryptor")
-        manifest = {"iso": str(iso), "firmware": str(firmware), "self": info,
-                    "game_root": str(game), "elf": str(target), "sdat": str(dec) if dec.exists() else None}
+            output = _run(sdat_command, {**values, "input": str(sdat), "output": str(dec)}, "SDAT decryptor")
+            if not dec.is_file() or dec.stat().st_size == 0:
+                detail = f"\n{output[-2000:]}" if output else ""
+                raise PipelineError(f"SDAT decryptor did not produce {dec}.{detail}")
+        manifest = {
+            "iso": str(iso),
+            "firmware": str(firmware_root),
+            "firmware_kind": firmware_kind,
+            "keys_dir": str(keys_dir) if keys_dir is not None else None,
+            "self": info,
+            "game_root": str(game),
+            "elf": str(target),
+            "sdat": str(dec) if dec.exists() else None,
+        }
         (out / "prepare-manifest.json").write_text(json.dumps(manifest, indent=2), "utf-8")
         return manifest
 
