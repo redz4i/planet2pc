@@ -16,9 +16,7 @@ import sys
 import tempfile
 import threading
 import webbrowser
-import urllib.error
 import urllib.request
-import zipfile
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
@@ -115,6 +113,7 @@ class Launcher(tk.Tk):
         )
         self.toolkit = tk.StringVar(value=self.settings.get("toolkit", ""))
         self.project = tk.StringVar(value=self.settings.get("project", ""))
+        self._busy = False
         self.status = tk.StringVar(value="Ready. Select a local build or prepare one from your own game files.")
         self._make_ui()
         self.after(500, self.check_update)
@@ -230,7 +229,36 @@ class Launcher(tk.Tk):
         self.status.set(f"Imported savedata {name}. It will be available when the game starts.")
         messagebox.showinfo(APP_NAME, f"Savedata {name} was imported. Start the game to use it.")
 
+    def _run_background(self, status_text: str, work, on_success, error_title: str):
+        if self._busy:
+            messagebox.showinfo(APP_NAME, "Another task is already running. Please wait for it to finish.")
+            return
+        self._busy = True
+        self.status.set(status_text)
+
+        def worker():
+            try:
+                result = work()
+            except (PipelineError, OSError, ValueError) as exc:
+                self.after(0, lambda exc=exc: self._finish_background_error(error_title, str(exc)))
+                return
+            self.after(0, lambda result=result: self._finish_background_ok(on_success, result))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _finish_background_ok(self, on_success, result):
+        self._busy = False
+        on_success(result)
+
+    def _finish_background_error(self, title: str, message: str):
+        self._busy = False
+        self.status.set(title)
+        messagebox.showerror(APP_NAME, message)
+
     def build_native(self):
+        if self._busy:
+            messagebox.showinfo(APP_NAME, "Another task is already running. Please wait for it to finish.")
+            return
         prepared = pathlib.Path(self.game_dir.get().strip()).parent if self.game_dir.get().strip() else pathlib.Path()
         if not prepared or not (prepared / "prepare-manifest.json").is_file():
             messagebox.showerror(APP_NAME, "Prepare an ISO first.")
@@ -243,15 +271,22 @@ class Launcher(tk.Tk):
             value = filedialog.askdirectory(title="Select the game project checkout")
             if not value: return
             self.project.set(value)
-        self.save(); self.status.set("Lifting PPU/SPU code and compiling the native game…")
-        try:
-            binary = lift_and_build(prepared, pathlib.Path(self.toolkit.get()), pathlib.Path(self.project.get()))
-        except (PipelineError, OSError, ValueError) as exc:
-            self.status.set("Native build failed.")
-            messagebox.showerror(APP_NAME, str(exc)); return
-        self.executable.set(str(binary)); self.save()
-        self.status.set("Native Windows game build completed.")
-        messagebox.showinfo(APP_NAME, f"Build completed:\n{binary}")
+        self.save()
+        toolkit_path = pathlib.Path(self.toolkit.get())
+        project_path = pathlib.Path(self.project.get())
+
+        def on_done(binary: pathlib.Path):
+            self.executable.set(str(binary))
+            self.save()
+            self.status.set("Native Windows game build completed.")
+            messagebox.showinfo(APP_NAME, f"Build completed:\n{binary}")
+
+        self._run_background(
+            "Lifting PPU/SPU code and compiling the native game…",
+            lambda: lift_and_build(prepared, toolkit_path, project_path),
+            on_done,
+            "Native build failed.",
+        )
 
     def play(self):
         exe = pathlib.Path(self.executable.get().strip())
@@ -322,16 +357,27 @@ class Launcher(tk.Tk):
                 lines.append(f"Visual Studio: {compiler or 'not found'}")
             if not compiler:
                 missing.append("Visual Studio")
+        python_exe = os.environ.get("PYTHON") or shutil.which("python") or shutil.which("python3") or ""
+        if python_exe:
+            lines.append(f"Python: {python_exe} ({self._tool_version(python_exe) or 'on PATH'})")
+        else:
+            lines.append("Python: not found (needed for Build native game)")
+            missing.append("Python")
         text = "\n".join(lines)
         if missing:
             message = (text + "\n\nCMake and Ninja ship inside the launcher. Building the game still needs "
-                       "Visual Studio Build Tools with the Desktop C++ workload and the Windows SDK.")
-            if messagebox.askyesno(APP_NAME, message + "\n\nOpen the official Microsoft download page?"):
+                       "Python 3 on PATH and Visual Studio Build Tools with the Desktop C++ workload and Windows SDK.")
+            if "Visual Studio" in missing and messagebox.askyesno(APP_NAME, message + "\n\nOpen the official Microsoft download page?"):
                 webbrowser.open(VS_DOWNLOAD_URL)
+            elif "Visual Studio" not in missing:
+                messagebox.showwarning(APP_NAME, message)
         else:
             messagebox.showinfo(APP_NAME, "Windows build tools detected:\n" + text)
 
     def prepare_iso(self):
+        if self._busy:
+            messagebox.showinfo(APP_NAME, "Another task is already running. Please wait for it to finish.")
+            return
         iso = filedialog.askopenfilename(title="Select your legally obtained Special Edition ISO", filetypes=[("PS3 disc image", "*.iso"), ("All files", "*.*")])
         if not iso:
             return
@@ -345,20 +391,35 @@ class Launcher(tk.Tk):
             value = simpledialog.askstring("SDAT decryptor", "Command template for SDAT decryption. Use {input}, {output}, {firmware}, {keys}:")
             if not value: return
             self.sdat_command.set(value)
-        output_value = self.game_dir.get().strip() or filedialog.askdirectory(title="Choose preparation output folder")
+        existing_game = self.game_dir.get().strip()
+        already_prepared = bool(
+            existing_game and (
+                (pathlib.Path(existing_game).parent / "prepare-manifest.json").is_file()
+                or pathlib.Path(existing_game).name == "game"
+            )
+        )
+        output_value = "" if already_prepared else existing_game
+        output_value = output_value or filedialog.askdirectory(title="Choose preparation output folder")
         if not output_value: return
         output = pathlib.Path(output_value)
-        self.save(); self.status.set("Extracting ISO and decrypting locally…")
-        try:
-            manifest = prepare(pathlib.Path(iso), pathlib.Path(self.firmware.get()), output, self.self_command.get(), self.sdat_command.get())
-        except (PipelineError, OSError, ValueError) as exc:
-            self.status.set("Preparation failed.")
-            messagebox.showerror(APP_NAME, str(exc)); return
-        self.game_dir.set(manifest["game_root"])
-        self.elf.set(manifest["elf"])
         self.save()
-        self.status.set("ISO preparation completed. Generated ELF and decrypted SDAT are ready for lifting/building.")
-        messagebox.showinfo(APP_NAME, "ISO preparation completed. The next step is the PPU/SPU lift and Windows build.")
+        firmware_path = pathlib.Path(self.firmware.get())
+        self_cmd = self.self_command.get()
+        sdat_cmd = self.sdat_command.get()
+
+        def on_done(manifest: dict):
+            self.game_dir.set(manifest["game_root"])
+            self.elf.set(manifest["elf"])
+            self.save()
+            self.status.set("ISO preparation completed. Generated ELF and decrypted SDAT are ready for lifting/building.")
+            messagebox.showinfo(APP_NAME, "ISO preparation completed. The next step is the PPU/SPU lift and Windows build.")
+
+        self._run_background(
+            "Extracting ISO and decrypting locally…",
+            lambda: prepare(pathlib.Path(iso), firmware_path, output, self_cmd, sdat_cmd),
+            on_done,
+            "Preparation failed.",
+        )
 
     def check_update(self):
         self.status.set("Checking GitHub Releases…")
@@ -398,9 +459,10 @@ class Launcher(tk.Tk):
     def _offer_update(self, staged: pathlib.Path, tag: str):
         self.status.set(f"Update {tag} is ready.")
         if messagebox.askyesno(APP_NAME, f"Install launcher update {tag} and restart?"):
-            # Keep the managed copy under LocalAppData so updates work even when
-            # the first run was launched from Downloads or a protected folder.
-            current = USER_DIR / "LBP2RecompLauncher.exe"
+            # Update the running executable in-place when writable so copies in
+            # Downloads do not stay outdated; otherwise fall back to LocalAppData.
+            running = pathlib.Path(sys.executable)
+            current = running if os.access(running.parent, os.W_OK) else USER_DIR / "LBP2RecompLauncher.exe"
             script = USER_DIR / "update-launcher.cmd"
             script.write_text(f'@echo off\r\ntimeout /t 2 /nobreak >nul\r\ncopy /y "{staged}" "{current}" >nul\r\nstart "" "{current}"\r\ndel "%~f0"\r\n', encoding="utf-8")
             subprocess.Popen(["cmd.exe", "/c", str(script)], creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))

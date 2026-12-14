@@ -332,25 +332,34 @@ def lift_and_build(prepared: pathlib.Path, toolkit: pathlib.Path,
     manifest = json.loads(manifest_path.read_text("utf-8"))
     elf = pathlib.Path(manifest["elf"]); game = pathlib.Path(manifest["game_root"])
     if not elf.is_file(): raise PipelineError(f"Prepared ELF is missing: {elf}")
-    python = os.environ.get("PYTHON", "python")
+    python = os.environ.get("PYTHON") or shutil.which("python") or shutil.which("python3") or ""
+    if not python:
+        raise PipelineError("Python was not found on PATH. Install Python 3 and enable 'Add python.exe to PATH'.")
     build_env = os.environ.copy()
     build_env.update(msvc_environment())
     lift = prepared / "lift"; recompiled = prepared / "recompiled"; spu = prepared / "spu"
     lift.mkdir(exist_ok=True); recompiled.mkdir(exist_ok=True); (spu / "images").mkdir(parents=True, exist_ok=True)
-    def run(args, label):
-        try: result = subprocess.run(args, cwd=str(project), text=True, capture_output=True, check=False, env=build_env)
+    def run(args, label, cwd=project):
+        try: result = subprocess.run(args, cwd=str(cwd), text=True, capture_output=True, check=False, env=build_env)
         except OSError as exc: raise PipelineError(f"Could not start {label}: {exc}") from exc
         if result.returncode: raise PipelineError(f"{label} failed ({result.returncode}):\n{(result.stderr or result.stdout)[-3000:]}")
-    functions = lift / "lbp2.functions.json"; imports = lift / "lbp2.imports.json"
     run([python, str(_toolkit_script(toolkit, "ppu_loader.py")), str(elf), "-o", str(lift)], "PPU analysis")
+    functions = lift / f"{elf.stem}.functions.json"
+    if not functions.is_file():
+        functions = next(iter(sorted(lift.glob("*.functions.json"))), functions)
+    imports = lift / f"{elf.stem}.imports.json"
+    if not imports.is_file():
+        imports = next(iter(sorted(lift.glob("*.imports.json"))), imports)
     run([python, str(_toolkit_script(toolkit, "ppu_lifter.py")), str(elf), "--functions", str(functions), "--hle-stubs", str(imports), "--output", str(recompiled), "--jobs", str(max(1, jobs))], "PPU lifting")
     patch_stubs = project / "patch_stubs.py"
-    if patch_stubs.is_file(): run([python, str(patch_stubs)], "import stub patching")
+    if patch_stubs.is_file():
+        # patch_stubs.py edits recompiled/ppu_recomp_*.cpp relative to cwd.
+        run([python, str(patch_stubs)], "import stub patching", cwd=prepared)
     run([python, str(_toolkit_script(toolkit, "extract_spu_images.py")), str(elf), "-o", str(spu / "images")], "SPU image extraction")
     run([python, str(_toolkit_script(toolkit, "build_spu_workloads.py")), "--images", str(spu / "images"), "--lifted", str(spu), "--out", str(spu / "spu_workloads.c"), "--register-fn", "port_spu_register_all", "--constructor"], "SPU lifting")
     sdat = game / "PS3_GAME" / "USRDIR" / "data.sdat.dec"
     if sdat.is_file():
-        run([python, str(_toolkit_script(toolkit, "extract_jobmods.py")), "--usrdir", str(game / "PS3_GAME" / "USRDIR"), "--sdat", str(sdat), "--out", str(spu / "jobmods")], "job module extraction")
+        run([python, str(_toolkit_script(toolkit, "extract_jobmods.py")), "--usrdir", str(game / "PS3_GAME" / "USRDIR"), "--sdat", sdat.name, "--out", str(spu / "jobmods")], "job module extraction")
         run([python, str(_toolkit_script(toolkit, "lift_jobmods.py")), "--jobmods", str(spu / "jobmods"), "--out", str(spu), "--register", str(spu / "jobmods_register.c")], "job module lifting")
     build = prepared / "build"
     cmake = cmake_executable()
